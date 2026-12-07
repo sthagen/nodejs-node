@@ -241,6 +241,8 @@ class BytecodeGraphBuilder {
     kSet,
     // Define value to the receiver without checking the prototype chain.
     kDefineOwn,
+    // Like kDefineOwn, but inside an object literal
+    kDefineOwnInLiteral
   };
   void BuildNamedStore(NamedStoreMode store_mode);
   void BuildLdaLookupSlot(TypeofMode typeof_mode);
@@ -1570,6 +1572,11 @@ void BytecodeGraphBuilder::VisitLdaTheHole() {
   environment()->BindAccumulator(node);
 }
 
+void BytecodeGraphBuilder::VisitLdaTdzHole() {
+  Node* node = jsgraph()->TdzHoleConstant();
+  environment()->BindAccumulator(node);
+}
+
 void BytecodeGraphBuilder::VisitLdaTrue() {
   Node* node = jsgraph()->TrueConstant();
   environment()->BindAccumulator(node);
@@ -1726,9 +1733,13 @@ void BytecodeGraphBuilder::VisitLdaContextSlot() {
 }
 
 void BytecodeGraphBuilder::VisitLdaImmutableContextSlot() {
+  // LdaImmutableContextSlot is emitted for kNotAssigned context slots, which
+  // the debugger may still mutate at runtime.
+  bool immutable =
+      !broker()->isolate()->is_context_slot_not_assigned_unreliable();
   const Operator* op = javascript()->LoadContextNoCell(
       bytecode_iterator().GetUnsignedImmediateOperand(2),
-      bytecode_iterator().GetContextSlotOperand(1), true);
+      bytecode_iterator().GetContextSlotOperand(1), immutable);
   Node* node = NewNode(op);
   Node* context =
       environment()->LookupRegister(bytecode_iterator().GetRegisterOperand(0));
@@ -1751,8 +1762,12 @@ void BytecodeGraphBuilder::VisitLdaCurrentContextSlot() {
 }
 
 void BytecodeGraphBuilder::VisitLdaImmutableCurrentContextSlot() {
+  // LdaImmutableCurrentContextSlot is emitted for kNotAssigned context slots,
+  // which the debugger may still mutate at runtime.
+  bool immutable =
+      !broker()->isolate()->is_context_slot_not_assigned_unreliable();
   const Operator* op = javascript()->LoadContextNoCell(
-      0, bytecode_iterator().GetContextSlotOperand(0), true);
+      0, bytecode_iterator().GetContextSlotOperand(0), immutable);
   Node* node = NewNode(op);
   environment()->BindAccumulator(node);
 }
@@ -2189,7 +2204,12 @@ void BytecodeGraphBuilder::BuildNamedStore(NamedStoreMode store_mode) {
     DCHECK_EQ(FeedbackSlotKind::kDefineNamedOwn,
               broker()->GetFeedbackSlotKind(feedback));
 
-    op = javascript()->DefineNamedOwnProperty(name, feedback);
+    op = javascript()->DefineNamedOwnProperty(false, name, feedback);
+  } else if (store_mode == NamedStoreMode::kDefineOwnInLiteral) {
+    DCHECK_EQ(FeedbackSlotKind::kDefineNamedOwn,
+              broker()->GetFeedbackSlotKind(feedback));
+
+    op = javascript()->DefineNamedOwnProperty(true, name, feedback);
   } else {
     DCHECK_EQ(NamedStoreMode::kSet, store_mode);
     LanguageMode language_mode =
@@ -2311,6 +2331,10 @@ void BytecodeGraphBuilder::VisitDefineNamedOwnProperty() {
   BuildNamedStore(NamedStoreMode::kDefineOwn);
 }
 
+void BytecodeGraphBuilder::VisitDefineNamedOwnPropertyInLiteral() {
+  BuildNamedStore(NamedStoreMode::kDefineOwnInLiteral);
+}
+
 void BytecodeGraphBuilder::VisitSetKeyedProperty() {
   PrepareEagerCheckpoint();
   Node* value = environment()->LookupAccumulator();
@@ -2414,15 +2438,7 @@ void BytecodeGraphBuilder::VisitPopContext() {
 void BytecodeGraphBuilder::VisitCreateClosure() {
   SharedFunctionInfoRef shared_info =
       MakeRefForConstantPoolOperand<SharedFunctionInfo>(0);
-  AllocationType allocation =
-      interpreter::CreateClosureFlags::PretenuredBit::decode(
-          bytecode_iterator().GetFlag8Operand(2))
-          ? AllocationType::kOld
-          : AllocationType::kYoung;
-  CodeRef compile_lazy =
-      MakeRef(broker(), *BUILTIN_CODE(jsgraph()->isolate(), CompileLazy));
-  const Operator* op =
-      javascript()->CreateClosure(shared_info, compile_lazy, allocation);
+  const Operator* op = javascript()->CreateClosure(shared_info);
   Node* closure = NewNode(
       op, BuildLoadFeedbackCell(bytecode_iterator().GetFeedbackSlotOperand(1)));
   environment()->BindAccumulator(closure);
@@ -3071,27 +3087,27 @@ void BytecodeGraphBuilder::BuildHoleCheckAndThrow(
   environment()->BindAccumulator(accumulator);
 }
 
-void BytecodeGraphBuilder::VisitThrowReferenceErrorIfHole() {
+void BytecodeGraphBuilder::VisitThrowReferenceErrorIfTdzHole() {
   Node* accumulator = environment()->LookupAccumulator();
   Node* check_for_hole = NewNode(simplified()->ReferenceEqual(), accumulator,
-                                 jsgraph()->TheHoleConstant());
+                                 jsgraph()->TdzHoleConstant());
   Node* name =
       jsgraph()->ConstantNoHole(MakeRefForConstantPoolOperand(0), broker());
   BuildHoleCheckAndThrow(check_for_hole,
                          Runtime::kThrowAccessedUninitializedVariable, name);
 }
 
-void BytecodeGraphBuilder::VisitThrowSuperNotCalledIfHole() {
+void BytecodeGraphBuilder::VisitThrowSuperNotCalledIfTdzHole() {
   Node* accumulator = environment()->LookupAccumulator();
   Node* check_for_hole = NewNode(simplified()->ReferenceEqual(), accumulator,
-                                 jsgraph()->TheHoleConstant());
+                                 jsgraph()->TdzHoleConstant());
   BuildHoleCheckAndThrow(check_for_hole, Runtime::kThrowSuperNotCalled);
 }
 
-void BytecodeGraphBuilder::VisitThrowSuperAlreadyCalledIfNotHole() {
+void BytecodeGraphBuilder::VisitThrowSuperAlreadyCalledIfNotTdzHole() {
   Node* accumulator = environment()->LookupAccumulator();
   Node* check_for_hole = NewNode(simplified()->ReferenceEqual(), accumulator,
-                                 jsgraph()->TheHoleConstant());
+                                 jsgraph()->TdzHoleConstant());
   Node* check_for_not_hole =
       NewNode(simplified()->BooleanNot(), check_for_hole);
   BuildHoleCheckAndThrow(check_for_not_hole,

@@ -25,6 +25,9 @@ namespace v8::internal {
   }
 ODDBALL_LIST(IS_TYPE_FUNCTION_DEF)
 HOLE_LIST(IS_TYPE_FUNCTION_DEF)
+#ifndef V8_ENABLE_TDZ_HOLE
+IS_TYPE_FUNCTION_DEF(TdzHole)
+#endif
 IS_TYPE_FUNCTION_DEF(UndefinedContextCell)
 #undef IS_TYPE_FUNCTION_DEF
 
@@ -52,6 +55,9 @@ IS_TYPE_FUNCTION_DEF(UndefinedContextCell)
 #endif
 ODDBALL_LIST(IS_TYPE_FUNCTION_DEF)
 HOLE_LIST(IS_TYPE_FUNCTION_DEF)
+#ifndef V8_ENABLE_TDZ_HOLE
+IS_TYPE_FUNCTION_DEF(TdzHole, the_hole_value, TheHoleValue)
+#endif
 IS_TYPE_FUNCTION_DEF(UndefinedContextCell, undefined_context_cell,
                      UndefinedContextCell)
 #undef IS_TYPE_FUNCTION_DEF
@@ -76,6 +82,8 @@ inline bool IsAnyHoleNoSpaceCheck(Tagged<HeapObject> obj) {
 inline bool IsWasmNullNoSpaceCheck(Tagged<HeapObject> obj) {
 #if V8_STATIC_ROOTS_BOOL && V8_ENABLE_WEBASSEMBLY
   return static_cast<Tagged_t>(obj.ptr()) == StaticReadOnlyRoot::kWasmNull;
+#elif V8_STATIC_ROOTS_GENERATION_BOOL && V8_ENABLE_WEBASSEMBLY
+  return obj == GetReadOnlyRoots().wasm_null();
 #elif V8_ENABLE_WEBASSEMBLY
   return obj->map()->instance_type() == WASM_NULL_TYPE;
 #else

@@ -332,7 +332,8 @@
       {'name': 'v8testing', 'shards': 7},
       {'name': 'benchmarks', 'shards': 5},
       {'name': 'mozilla', 'shards': 5},
-      {'name': 'test262', 'shards': 12},
+      {'name': 'test262', 'variant': 'default', 'shards': 6},
+      {'name': 'test262', 'variant': 'future', 'shards': 6},
     ],
   },
   'v8_linux64_dbg': {
@@ -445,8 +446,9 @@
     'swarming_dimensions' : {
       'os': 'Ubuntu-22.04',
     },
-    # TODO(almuthanna): Add a new test config for the fuzzilli suite.
-    'tests': [],
+    'tests': [
+      {'name': 'mjsunit', 'variant': 'default'},
+    ],
   },
   'v8_linux64_fyi_rel': {
     'swarming_dimensions' : {
@@ -518,20 +520,13 @@
       },
     ],
   },
-  'v8_linux64_gcc_rel': {
-    'swarming_dimensions' : {
-      'os': 'Ubuntu-20.04',
-    },
-    'tests': [
-      {'name': 'v8testing'},
-    ],
-  },
-  'v8_linux64_jammy_gcc_rel': {
-    'swarming_dimensions' : {
+  'v8_linux64_icu4x_dbg': {
+    'swarming_dimensions': {
       'os': 'Ubuntu-22.04',
     },
     'tests': [
-      {'name': 'v8testing'},
+      {'name': 'intl', 'variant': 'ecma402_icu4x_plural_rules'},
+      {'name': 'test262', 'variant': 'ecma402_icu4x_plural_rules', 'shards': 4},
     ],
   },
   'v8_linux64_lower_limits_rel': {
@@ -1175,6 +1170,15 @@
   ### luci.v8.ci
   ##############################################################################
   # Main.
+  'Linux64 - icu4x - debug': {
+    'swarming_dimensions': {
+      'os': 'Ubuntu-22.04',
+    },
+    'tests': [
+      {'name': 'intl', 'variant': 'ecma402_icu4x_plural_rules'},
+      {'name': 'test262', 'variant': 'ecma402_icu4x_plural_rules', 'shards': 4},
+    ],
+  },
   'V8 Linux': {
     'swarming_dimensions': {
       'cpu': 'x86-64-avx2',
@@ -1408,6 +1412,14 @@
       },
     ],
   },
+  'V8 Linux64 - Fuzzilli': {
+    'swarming_dimensions' : {
+      'os': 'Ubuntu-22.04',
+    },
+    'tests': [
+      {'name': 'mjsunit', 'variant': 'default'},
+    ],
+  },
   'V8 Linux64 - official': {
     'swarming_dimensions' : {
       'cpu': 'x86-64-avx2',
@@ -1629,22 +1641,6 @@
       },
     ],
   },
-  'V8 Linux64 gcc': {
-    'swarming_dimensions' : {
-      'os': 'Ubuntu-20.04',
-    },
-    'tests': [
-      {'name': 'v8testing'},
-    ],
-  },
-  'V8 Linux64 - jammy - gcc': {
-    'swarming_dimensions' : {
-      'os': 'Ubuntu-22.04',
-    },
-    'tests': [
-      {'name': 'v8testing'},
-    ],
-  },
   'V8 Linux64 - gc stress': {
     'swarming_dimensions': {
       'cpu': 'x86-64-avx2',
@@ -1831,7 +1827,8 @@
       {'name': 'v8testing', 'shards': 7},
       {'name': 'benchmarks', 'shards': 5},
       {'name': 'mozilla', 'shards': 5},
-      {'name': 'test262', 'shards': 16},
+      {'name': 'test262', 'variant': 'default', 'shards': 4},
+      {'name': 'test262', 'variant': 'future', 'shards': 4},
     ],
   },
   'V8 Linux64 GC Stress - custom snapshot': {
@@ -2245,7 +2242,7 @@
     },
     'tests': [
       {'name': 'mozilla', 'shards': 3},
-      {'name': 'test262', 'variant': 'default', 'shards': 3},
+      {'name': 'test262', 'variant': 'default', 'shards': 6},
       {'name': 'v8testing', 'shards': 10},
       {'name': 'v8testing', 'variant': 'extra', 'shards': 9},
       {'name': 'v8testing', 'variant': 'turbolev', 'shards': 2},
@@ -2337,7 +2334,7 @@
     },
     'tests': [
       {'name': 'mozilla', 'shards': 2},
-      {'name': 'test262', 'variant': 'default', 'shards': 3},
+      {'name': 'test262', 'variant': 'default', 'shards': 6},
       {'name': 'v8testing', 'shards': 12},
       {'name': 'v8testing', 'variant': 'extra', 'shards': 14},
       {

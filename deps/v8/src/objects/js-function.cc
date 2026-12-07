@@ -991,8 +991,9 @@ void JSFunction::EnsureHasInitialMap(Isolate* isolate,
   // system.
   // TODO(leszeks): Figure out if this CHECK is needed.
   CHECK(IsJSReceiver(*prototype));
-  JSFunction::SetInitialMap(isolate, function, map, prototype);
+  // Initialize slack tracking before publishing the map to concurrent readers.
   map->StartInobjectSlackTracking();
+  JSFunction::SetInitialMap(isolate, function, map, prototype);
 }
 
 namespace {
@@ -1183,11 +1184,12 @@ bool FastInitializeDerivedMap(Isolate* isolate,
       Map::CopyInitialMap(isolate, constructor_initial_map, instance_size,
                           in_object_properties, unused_property_fields);
   map->set_new_target_is_base(false);
+  // Initialize slack tracking before publishing the map to concurrent readers.
+  map->set_construction_counter(Map::kNoSlackTracking);
+  map->StartInobjectSlackTracking();
   DirectHandle<JSReceiver> prototype(new_target->instance_prototype(), isolate);
   JSFunction::SetInitialMap(isolate, new_target, map, prototype, constructor);
   DCHECK(IsJSReceiver(new_target->instance_prototype()));
-  map->set_construction_counter(Map::kNoSlackTracking);
-  map->StartInobjectSlackTracking();
   return true;
 }
 
@@ -1415,7 +1417,7 @@ DirectHandle<String> JSFunction::GetDebugName(
     // that exact behavior and go with SharedFunctionInfo::DebugName()
     // in case of the fast-path.
     DirectHandle<Object> name = JSReceiver::GetDataProperty(
-        isolate, function, isolate->factory()->name_string());
+        isolate, function, isolate->factory()->name_string(), allow_allocation);
     if (IsString(*name)) return Cast<String>(name);
   }
   return SharedFunctionInfo::DebugName(
@@ -1484,7 +1486,8 @@ DirectHandle<String> JSFunction::ToString(Isolate* isolate,
   }
 
   // Check if we have source code for the {function}.
-  if (!shared_info->HasSourceCode()) {
+  if (!shared_info->HasSourceCode() ||
+      shared_info->StartPosition() == shared_info->EndPosition()) {
     return NativeCodeFunctionSourceString(isolate, shared_info);
   }
 

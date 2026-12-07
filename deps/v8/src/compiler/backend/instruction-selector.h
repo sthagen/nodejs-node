@@ -388,6 +388,13 @@ struct PushParameter {
 
   turboshaft::OpIndex node;
   LinkageLocation location;
+#if V8_ENABLE_WEBASSEMBLY && V8_ENABLE_SANDBOX
+  // For Wasm return values in registers that need pointer decompression, `op`
+  // holds the temporary operand at the return location so `EmitPrepareResults`
+  // can decompress it into `node`'s virtual register.
+  InstructionOperand op;
+  bool needs_decompression = false;
+#endif  // V8_ENABLE_WEBASSEMBLY && V8_ENABLE_SANDBOX
 };
 
 enum class FrameStateInputKind { kAny, kStackSlot };
@@ -612,8 +619,6 @@ class V8_EXPORT_PRIVATE InstructionSelector final
   // to the roots register.
   bool CanAddressRelativeToRootsRegister(
       const ExternalReference& reference) const;
-  // Check if we can use the roots register to access GC roots.
-  bool CanUseRootsRegister() const;
 
   Isolate* isolate() const { return sequence()->isolate(); }
 
@@ -781,29 +786,9 @@ class V8_EXPORT_PRIVATE InstructionSelector final
       DCHECK_NOT_NULL(load_);
       return load_->result_rep;
     }
-    bool is_trapping(bool* traps_on_null) const {
-      if (kind().with_trap_handler) {
-        if (load_) {
-          *traps_on_null = load_->kind.trap_on_null;
-#if V8_ENABLE_SIMD128
-        } else {
-#if V8_ENABLE_SIMD256
-          DCHECK(
-              (load_transform_ && !load_transform_->load_kind.trap_on_null) ||
-              (load_transform256_ &&
-               !load_transform256_->load_kind.trap_on_null));
-#else
-          DCHECK(load_transform_);
-          DCHECK(!load_transform_->load_kind.trap_on_null);
-#endif  // V8_ENABLE_SIMD256
-          *traps_on_null = false;
-#endif  // V8_ENABLE_SIMD128
-        }
-        return true;
-      }
-      return false;
-    }
+    bool is_trapping() const { return kind().with_trap_handler; }
     bool is_atomic() const { return kind().is_atomic; }
+    bool has_shared_base() const { return kind().shared_base; }
 
     turboshaft::OpIndex base() const {
       if (load_) return load_->base();
@@ -920,8 +905,8 @@ class V8_EXPORT_PRIVATE InstructionSelector final
     turboshaft::OpIndex base() const { return op_->base(); }
     turboshaft::OptionalOpIndex index() const { return op_->index(); }
     turboshaft::OpIndex value() const { return op_->value(); }
-    IndirectPointerTag indirect_pointer_tag() const {
-      return static_cast<IndirectPointerTag>(op_->indirect_pointer_tag());
+    TrustedPointerTag trusted_pointer_tag() const {
+      return static_cast<TrustedPointerTag>(op_->trusted_pointer_tag());
     }
     int32_t displacement() const {
       static_assert(
@@ -940,9 +925,6 @@ class V8_EXPORT_PRIVATE InstructionSelector final
       return op_->element_size_log2;
     }
 
-    bool is_store_trap_on_null() const {
-      return op_->kind.with_trap_handler && op_->kind.trap_on_null;
-    }
 
     operator turboshaft::OpIndex() const { return node_; }
 
@@ -974,7 +956,7 @@ class V8_EXPORT_PRIVATE InstructionSelector final
       return true;
     }
 
-    const uint8_t* data() const { return op128_->shuffle; }
+    const uint8_t* data() const { return op128_->shuffle.data(); }
 
     turboshaft::OpIndex input(int index) const {
       DCHECK_LT(index, op128_->input_count);
@@ -1136,6 +1118,9 @@ class V8_EXPORT_PRIVATE InstructionSelector final
   // Visit the node and generate code for IEEE 754 functions.
   void VisitFloat64Ieee754Binop(turboshaft::OpIndex, InstructionCode code);
   void VisitFloat64Ieee754Unop(turboshaft::OpIndex, InstructionCode code);
+
+  void EmitDecompressTaggedParam(turboshaft::OpIndex node,
+                                 InstructionOperand temp_op);
 
 #define DECLARE_GENERATOR_T(x) void Visit##x(turboshaft::OpIndex node);
   DECLARE_GENERATOR_T(Word32And)
@@ -1640,6 +1625,11 @@ class V8_EXPORT_PRIVATE InstructionSelector final
   // for non-phi nodes.
   ZoneVector<Upper32BitsState> phi_states_;
 #endif
+
+#if V8_ENABLE_WEBASSEMBLY && V8_ENABLE_SANDBOX
+  ZoneVector<std::pair<turboshaft::OpIndex, int>> params_to_decompress_;
+  int param_instructions_start_ = -1;
+#endif  // V8_ENABLE_WEBASSEMBLY && V8_ENABLE_SANDBOX
 
 // CCMP branch-cascade fusion is compiled only where a ccmp emission path
 // exists: ARM64 (native) and x64 with APX (runtime-gated on APX availability).

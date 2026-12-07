@@ -418,13 +418,16 @@ CreateFunctionContextParameters const& CreateFunctionContextParametersOf(
 // Defines parameters for JSDefineNamedOwnProperty operator.
 class DefineNamedOwnPropertyParameters final {
  public:
-  DefineNamedOwnPropertyParameters(NameRef name, FeedbackSource const& feedback)
-      : name_(name), feedback_(feedback) {}
+  DefineNamedOwnPropertyParameters(bool in_literal, NameRef name,
+                                   FeedbackSource const& feedback)
+      : in_literal_(in_literal), name_(name), feedback_(feedback) {}
 
   NameRef name() const { return name_; }
   FeedbackSource const& feedback() const { return feedback_; }
+  bool in_literal() const { return in_literal_; }
 
  private:
+  bool in_literal_;
   const NameRef name_;
   FeedbackSource const feedback_;
 
@@ -744,36 +747,6 @@ class CreateBoundFunctionParameters final {
 const CreateBoundFunctionParameters& CreateBoundFunctionParametersOf(
     const Operator* op);
 
-// Defines shared information for the closure that should be created. This is
-// used as a parameter by JSCreateClosure operators.
-class CreateClosureParameters final {
- public:
-  CreateClosureParameters(SharedFunctionInfoRef shared_info, CodeRef code,
-                          AllocationType allocation)
-      : shared_info_(shared_info), code_(code), allocation_(allocation) {}
-
-  SharedFunctionInfoRef shared_info() const { return shared_info_; }
-  CodeRef code() const { return code_; }
-  AllocationType allocation() const { return allocation_; }
-
- private:
-  const SharedFunctionInfoRef shared_info_;
-  const CodeRef code_;
-  AllocationType const allocation_;
-
-  friend bool operator==(CreateClosureParameters const&,
-                         CreateClosureParameters const&);
-  friend bool operator!=(CreateClosureParameters const&,
-                         CreateClosureParameters const&);
-
-  friend size_t hash_value(CreateClosureParameters const&);
-
-  friend std::ostream& operator<<(std::ostream&,
-                                  CreateClosureParameters const&);
-};
-
-const CreateClosureParameters& CreateClosureParametersOf(const Operator* op);
-
 class GetTemplateObjectParameters final {
  public:
   GetTemplateObjectParameters(TemplateObjectDescriptionRef description,
@@ -958,7 +931,7 @@ std::ostream& operator<<(std::ostream&, ForInParameters const&);
 const ForInParameters& ForInParametersOf(const Operator* op);
 
 #if V8_ENABLE_WEBASSEMBLY
-class JSWasmCallParameters {
+class JSWasmCallParameters final {
  public:
   explicit JSWasmCallParameters(wasm::NativeModule* native_module,
                                 int function_index,
@@ -991,6 +964,9 @@ int RegisterCountOf(Operator const* op) V8_WARN_UNUSED_RESULT;
 
 int GeneratorStoreValueCountOf(const Operator* op) V8_WARN_UNUSED_RESULT;
 int RestoreRegisterIndexOf(const Operator* op) V8_WARN_UNUSED_RESULT;
+
+SharedFunctionInfoRef SharedFunctionInfoOf(const Operator* op)
+    V8_WARN_UNUSED_RESULT;
 
 ScopeInfoRef ScopeInfoOf(const Operator* op) V8_WARN_UNUSED_RESULT;
 
@@ -1067,9 +1043,7 @@ class V8_EXPORT_PRIVATE JSOperatorBuilder final
   const Operator* CreateAsyncFunctionObject(int register_count);
   const Operator* CreateCollectionIterator(CollectionKind, IterationKind);
   const Operator* CreateBoundFunction(size_t arity, MapRef map);
-  const Operator* CreateClosure(
-      SharedFunctionInfoRef shared_info, CodeRef code,
-      AllocationType allocation = AllocationType::kYoung);
+  const Operator* CreateClosure(SharedFunctionInfoRef shared_info);
   const Operator* CreateIterResultObject();
   const Operator* CreateStringIterator();
   const Operator* CreateKeyValueArray();
@@ -1157,7 +1131,7 @@ class V8_EXPORT_PRIVATE JSOperatorBuilder final
   const Operator* SetNamedProperty(LanguageMode language_mode, NameRef name,
                                    FeedbackSource const& feedback);
 
-  const Operator* DefineNamedOwnProperty(NameRef name,
+  const Operator* DefineNamedOwnProperty(bool in_literal, NameRef name,
                                          FeedbackSource const& feedback);
   const Operator* DefineKeyedOwnPropertyInLiteral(
       const FeedbackSource& feedback);
@@ -1874,8 +1848,8 @@ class JSCreateClosureNode final : public JSNodeWrapperBase {
     DCHECK_EQ(IrOpcode::kJSCreateClosure, node->opcode());
   }
 
-  const CreateClosureParameters& Parameters() const {
-    return CreateClosureParametersOf(node()->op());
+  SharedFunctionInfoRef shared_info() const {
+    return SharedFunctionInfoOf(node()->op());
   }
 
 #define INPUTS(V) V(FeedbackCell, feedback_cell, 0, FeedbackCell)

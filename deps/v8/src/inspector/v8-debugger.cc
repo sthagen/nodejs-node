@@ -281,11 +281,13 @@ void V8Debugger::continueProgram(int targetContextGroupId,
     } else if (terminateOnResume) {
       v8::debug::SetTerminateOnResume(m_isolate);
 
-      v8::HandleScope handles(m_isolate);
-      v8::Local<v8::Context> context =
-          m_inspector->client()->ensureDefaultContextInGroup(
-              targetContextGroupId);
-      installTerminateExecutionCallbacks(context);
+      if (m_terminateExecutionReported) {
+        v8::HandleScope handles(m_isolate);
+        v8::Local<v8::Context> context =
+            m_inspector->client()->ensureDefaultContextInGroup(
+                targetContextGroupId);
+        installTerminateExecutionCallbacks(context);
+      }
 
       m_inspector->client()->quitMessageLoopOnPause();
     } else {
@@ -297,6 +299,7 @@ void V8Debugger::continueProgram(int targetContextGroupId,
 void V8Debugger::breakProgramOnAssert(int targetContextGroupId) {
   if (!enabled()) return;
   if (m_pauseOnExceptionsState == v8::debug::NoBreakOnException) return;
+  if (m_isolate->IsExecutionTerminating()) return;
   // Don't allow nested breaks.
   if (isPaused()) return;
   if (!canBreakProgram()) return;
@@ -316,11 +319,12 @@ void V8Debugger::stepIntoStatement(int targetContextGroupId,
   continueProgram(targetContextGroupId);
 }
 
-void V8Debugger::stepOverStatement(int targetContextGroupId) {
+void V8Debugger::stepOverStatement(int targetContextGroupId,
+                                   bool enterFunctions) {
   DCHECK(isPaused());
   DCHECK(targetContextGroupId);
   m_targetContextGroupId = targetContextGroupId;
-  v8::debug::PrepareStep(m_isolate, v8::debug::StepOver);
+  v8::debug::PrepareStep(m_isolate, v8::debug::StepOver, enterFunctions);
   continueProgram(targetContextGroupId);
 }
 
@@ -524,6 +528,11 @@ void V8Debugger::handleProgramBreak(
   DCHECK(contextGroupId);
   m_pausedContextGroupId = contextGroupId;
 
+  // Breaks scheduled through an API interrupt (Debugger.pause, OOM) arrive
+  // here with JavaScript execution disallowed. Like the pause message loop,
+  // the paused and resumed notifications can reach an embedder channel that
+  // runs JavaScript.
+  v8::Isolate::AllowJavascriptExecutionScope allow_script(m_isolate);
   m_inspector->forEachSession(
       contextGroupId,
       [&pausedContext, &exception, &breakpointIds, &exceptionType, &isUncaught,
@@ -535,7 +544,6 @@ void V8Debugger::handleProgramBreak(
         }
       });
   {
-    v8::Isolate::AllowJavascriptExecutionScope allow_script(m_isolate);
     v8::Context::Scope scope(pausedContext);
 
     m_inspector->forEachSession(
@@ -735,6 +743,23 @@ bool V8Debugger::ShouldBeSkipped(v8::Local<v8::debug::Script> script, int line,
   return hasAgents && allShouldBeSkipped;
 }
 
+bool V8Debugger::ShouldEnterFunction(v8::Local<v8::debug::Script> script,
+                                     const v8::debug::Location& start,
+                                     const v8::debug::Location& end) {
+  int contextId;
+  if (!script->ContextId().To(&contextId)) return false;
+  bool shouldEnter = false;
+  String16 scriptId = String16::fromInteger(script->Id());
+  m_inspector->forEachSession(
+      m_inspector->contextGroupId(contextId),
+      [&](V8InspectorSessionImpl* session) {
+        V8DebuggerAgentImpl* agent = session->debuggerAgent();
+        if (!agent->enabled()) return;
+        shouldEnter |= agent->shouldEnterFunction(scriptId, start, end);
+      });
+  return shouldEnter;
+}
+
 void V8Debugger::BreakpointConditionEvaluated(
     v8::Local<v8::Context> context, v8::debug::BreakpointId breakpoint_id,
     bool exception_thrown, v8::Local<v8::Value> exception) {
@@ -812,6 +837,7 @@ v8::MaybeLocal<v8::Value> V8Debugger::getTargetScopes(
     v8::Local<v8::Context> context, v8::Local<v8::Value> value,
     ScopeTargetKind kind) {
   std::unique_ptr<v8::debug::ScopeIterator> iterator;
+  v8::Local<v8::Function> generator_function;
   switch (kind) {
     case FUNCTION:
       iterator = v8::debug::ScopeIterator::CreateForFunction(
@@ -822,6 +848,7 @@ v8::MaybeLocal<v8::Value> V8Debugger::getTargetScopes(
           v8::debug::GeneratorObject::Cast(value);
       if (!generatorObject->IsSuspended()) return v8::MaybeLocal<v8::Value>();
 
+      generator_function = generatorObject->Function();
       iterator = v8::debug::ScopeIterator::CreateForGeneratorObject(
           m_isolate, value.As<v8::Object>());
       break;
@@ -832,7 +859,26 @@ v8::MaybeLocal<v8::Value> V8Debugger::getTargetScopes(
     return v8::MaybeLocal<v8::Value>();
   }
 
-  for (; !iterator->Done(); iterator->Advance()) {
+  // [[Scopes]] reflects the runtime context chain: For generators, list the
+  // generator's own scopes up to its function scope, then continue with the
+  // closure's context chain like for functions (instead of the lexical outer
+  // scopes). Empty scopes are omitted, except for a generator's own scope.
+  auto advance = [&]() {
+    if (!generator_function.IsEmpty() &&
+        iterator->GetType() == v8::debug::ScopeIterator::ScopeTypeLocal) {
+      iterator = v8::debug::ScopeIterator::CreateForFunction(
+          m_isolate, generator_function);
+      generator_function.Clear();
+    } else {
+      iterator->Advance();
+    }
+  };
+  for (; iterator && !iterator->Done(); advance()) {
+    if (iterator->GetType() != v8::debug::ScopeIterator::ScopeTypeLocal &&
+        iterator->GetVariableInfo() ==
+            v8::debug::ScopeIterator::VariableInfo::kEmpty) {
+      continue;
+    }
     v8::Local<v8::Object> scope = v8::Object::New(m_isolate);
     if (!addInternalObject(context, scope, V8InternalValueType::kScope)) {
       return v8::MaybeLocal<v8::Value>();

@@ -501,9 +501,13 @@ using DebugObjectCache = std::vector<Handle<HeapObject>>;
   V(LogEventCallback, event_logger, nullptr)                                \
   V(ModifyCodeGenerationFromStringsCallback2, modify_code_gen_callback,     \
     nullptr)                                                                \
+  V(DynamicScriptCompiledFromEmbedderCallback, dynamic_script_callback,     \
+    nullptr)                                                                \
   V(AllowWasmCodeGenerationCallback, allow_wasm_code_gen_callback, nullptr) \
-  V(ExtensionCallback, wasm_module_callback, &NoExtension)                  \
-  V(ExtensionCallback, wasm_instance_callback, &NoExtension)                \
+  V(WasmModuleCallback, wasm_module_callback, nullptr)                      \
+  V(ExtensionCallback, deprecated_wasm_module_callback, nullptr)            \
+  V(WasmInstanceCallback, wasm_instance_callback, nullptr)                  \
+  V(ExtensionCallback, deprecated_wasm_instance_callback, nullptr)          \
   V(SharedArrayBufferConstructorEnabledCallback,                            \
     sharedarraybuffer_constructor_enabled_callback, nullptr)                \
   V(WasmStreamingCallback, wasm_streaming_callback, nullptr)                \
@@ -514,6 +518,7 @@ using DebugObjectCache = std::vector<Handle<HeapObject>>;
     wasm_custom_descriptors_enabled_callback, nullptr)                      \
   V(IsJSApiWrapperNativeErrorCallback,                                      \
     is_js_api_wrapper_native_error_callback, nullptr)                       \
+  V(ArrayBufferDetachCallback, array_buffer_detach_callback, nullptr)       \
   /* State for Relocatable. */                                              \
   V(Relocatable*, relocatable_top, nullptr)                                 \
   V(DebugObjectCache*, string_stream_debug_object_cache, nullptr)           \
@@ -543,6 +548,7 @@ using DebugObjectCache = std::vector<Handle<HeapObject>>;
   V(bool, deoptimization_assert, true)                                      \
   V(bool, compilation_assert, true)                                         \
   V(bool, no_exception_assert, true)                                        \
+  V(bool, js_object_modification_assert, true)                              \
   V(uint32_t, wasm_switch_to_the_central_stack_counter, 0)
 
 #define THREAD_LOCAL_TOP_ACCESSOR(type, name)                         \
@@ -894,12 +900,6 @@ class V8_EXPORT_PRIVATE Isolate final : private HiddenFactory {
 
   inline Address* c_entry_fp_address() {
     return &thread_local_top()->c_entry_fp_;
-  }
-  static uint32_t c_entry_fp_offset() {
-    return static_cast<uint32_t>(OFFSET_OF(Isolate, isolate_data_) +
-                                 OFFSET_OF(IsolateData, thread_local_top_) +
-                                 OFFSET_OF(ThreadLocalTop, c_entry_fp_) -
-                                 isolate_root_bias());
   }
   inline Address* handler_address() { return &thread_local_top()->handler_; }
   inline Address* c_function_address() {
@@ -1390,34 +1390,6 @@ class V8_EXPORT_PRIVATE Isolate final : private HiddenFactory {
     return &isolate_data_.thread_local_top_;
   }
 
-  constexpr static uint32_t context_offset() {
-    return static_cast<uint32_t>(
-        OFFSET_OF(Isolate, isolate_data_) +
-        OFFSET_OF(IsolateData, thread_local_top_) +
-        OFFSET_OF(ThreadLocalTop, context_) -
-        isolate_root_bias());
-  }
-
-  constexpr static uint32_t central_stack_sp_offset() {
-    return static_cast<uintptr_t>(OFFSET_OF(Isolate, isolate_data_) +
-                                  OFFSET_OF(IsolateData, thread_local_top_) +
-                                  OFFSET_OF(ThreadLocalTop, central_stack_sp_) -
-                                  isolate_root_bias());
-  }
-
-  constexpr static uint32_t central_stack_limit_offset() {
-    return static_cast<uintptr_t>(
-        OFFSET_OF(Isolate, isolate_data_) +
-        OFFSET_OF(IsolateData, thread_local_top_) +
-        OFFSET_OF(ThreadLocalTop, central_stack_limit_) - isolate_root_bias());
-  }
-
-  static uint32_t error_message_param_offset() {
-    return static_cast<uint32_t>(OFFSET_OF(Isolate, isolate_data_) +
-                                 OFFSET_OF(IsolateData, error_message_param_) -
-                                 isolate_root_bias());
-  }
-
   uint8_t error_message_param() { return isolate_data_.error_message_param_; }
 
   THREAD_LOCAL_TOP_ADDRESS(uint8_t, is_on_central_stack_flag)
@@ -1699,12 +1671,13 @@ class V8_EXPORT_PRIVATE Isolate final : private HiddenFactory {
 
   const std::string& DefaultLocale();
 
+  bool DefaultLocaleMayRequireSpecialCaseMapping() const {
+    return isolate_data_.default_locale_may_require_special_case_mapping_;
+  }
+
   void ResetDefaultLocale();
 
-  void set_default_locale(const std::string& locale) {
-    DCHECK_EQ(default_locale_.length(), 0);
-    default_locale_ = locale;
-  }
+  void set_default_locale(const std::string& locale);
 
   enum class ICUObjectCacheType{
       kDefaultCollator, kDefaultNumberFormat, kDefaultSimpleDateFormat,
@@ -1796,6 +1769,11 @@ class V8_EXPORT_PRIVATE Isolate final : private HiddenFactory {
   // Flushes all pending concurrent optimization jobs from the optimizing
   // compile dispatcher's queue.
   void AbortConcurrentOptimization(BlockingBehavior blocking_behavior);
+
+  // Waits until all concurrent optimization jobs of this Isolate have
+  // finished. Finished jobs request an interrupt for installing their code, so
+  // they are finalized the next time interrupts are handled.
+  void WaitForConcurrentOptimizationJobs();
 
   int id() const { return id_; }
 
@@ -2121,6 +2099,7 @@ class V8_EXPORT_PRIVATE Isolate final : private HiddenFactory {
     }
   }
 
+  v8::CrashKey AllocateCrashKeyString(const char key[], CrashKeySize size);
   v8::CrashKey AddCrashKeyString(const char key[], CrashKeySize size,
                                  std::string_view value);
   void SetCrashKeyString(CrashKey crash_key, std::string_view value);
@@ -2218,8 +2197,6 @@ class V8_EXPORT_PRIVATE Isolate final : private HiddenFactory {
   void set_allow_atomics_wait(bool set) { allow_atomics_wait_ = set; }
   bool allow_atomics_wait() { return allow_atomics_wait_; }
 
-  bool flush_denormals() const { return flush_denormals_; }
-
   // Register a finalizer to be called at isolate teardown.
   void RegisterManagedPtrDestructor(ManagedPtrDestructor* finalizer);
 
@@ -2287,10 +2264,6 @@ class V8_EXPORT_PRIVATE Isolate final : private HiddenFactory {
     return isolate_data_.external_pointer_table_;
   }
 
-  Address external_pointer_table_address() {
-    return reinterpret_cast<Address>(&isolate_data_.external_pointer_table_);
-  }
-
   ExternalPointerTable& shared_external_pointer_table() {
     return *isolate_data_.shared_external_pointer_table_;
   }
@@ -2327,10 +2300,6 @@ class V8_EXPORT_PRIVATE Isolate final : private HiddenFactory {
     return isolate_data_.trusted_pointer_table_;
   }
 
-  Address trusted_pointer_table_base_address() const {
-    return isolate_data_.trusted_pointer_table_.base_address();
-  }
-
   TrustedPointerTable& shared_trusted_pointer_table() {
     return *isolate_data_.shared_trusted_pointer_table_;
   }
@@ -2345,11 +2314,6 @@ class V8_EXPORT_PRIVATE Isolate final : private HiddenFactory {
 
   TrustedPointerTable::Space* shared_trusted_pointer_space() {
     return shared_trusted_pointer_space_;
-  }
-
-  Address shared_trusted_pointer_table_base_address() {
-    return reinterpret_cast<Address>(
-        &isolate_data_.shared_trusted_pointer_table_);
   }
 
   TrustedPointerPublishingScope* trusted_pointer_publishing_scope() const {
@@ -2507,6 +2471,16 @@ class V8_EXPORT_PRIVATE Isolate final : private HiddenFactory {
     memory_saver_mode_enabled_ = memory_saver_mode_enabled;
   }
 
+  // Returns true if the debugger has mutated a context slot marked as
+  // kNotAssigned in ScopeInfo, making the kNotAssigned flag unreliable for
+  // constant-folding optimizations in this isolate.
+  bool is_context_slot_not_assigned_unreliable() const {
+    return context_slot_not_assigned_is_unreliable_.load(
+        std::memory_order_relaxed);
+  }
+
+  void MarkContextSlotNotAssignedIsUnreliable();
+
   void ReportExceptionFunctionCallback(
       DirectHandle<JSReceiver> receiver,
       DirectHandle<FunctionTemplateInfo> function,
@@ -2532,6 +2506,12 @@ class V8_EXPORT_PRIVATE Isolate final : private HiddenFactory {
 
   void Freeze(bool is_frozen) {
     is_frozen_ = is_frozen;
+    if (v8_flags.freeze_forces_marking_finalization && IsFrozen()) {
+      // We will either finalize an ongoing GC, or simply do a GC to reclaim
+      // any unreachable memory.
+      heap()->FinalizeIncrementalMarkingAtomicallyIfRunning(
+          i::GarbageCollectionReason::kFrozen);
+    }
   }
 
   static void IterateRegistersAndStackOfSimulator(
@@ -2725,6 +2705,7 @@ class V8_EXPORT_PRIVATE Isolate final : private HiddenFactory {
 
   std::atomic<bool> battery_saver_mode_enabled_ = false;
   std::atomic<bool> memory_saver_mode_enabled_ = false;
+  std::atomic<bool> context_slot_not_assigned_is_unreliable_ = false;
 
   // Helper function for RunHostImportModuleDynamicallyCallback.
   // Unpacks import attributes, if present, from the second argument to dynamic
@@ -2937,7 +2918,6 @@ class V8_EXPORT_PRIVATE Isolate final : private HiddenFactory {
       abort_on_uncaught_exception_callback_ = nullptr;
 
   bool allow_atomics_wait_ = true;
-  bool flush_denormals_ = false;
 
   base::Mutex managed_ptr_destructors_mutex_;
   ManagedPtrDestructor* managed_ptr_destructors_head_ = nullptr;

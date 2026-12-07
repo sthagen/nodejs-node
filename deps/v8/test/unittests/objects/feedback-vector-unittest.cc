@@ -468,19 +468,6 @@ TEST_F(FeedbackVectorTest, VectorLoadICStates) {
   nexus.ExtractMaps(&maps);
   CHECK_EQ(4, maps.size());
 
-  // Fill up to max_valid_polymorphic_map_count.
-  TryRunJS(
-      "for (let i = 4; i < 10; ++i) {"
-      "  let obj = { foo: 2 };"
-      "  obj['p' + i] = i;"
-      "  f(obj);"
-      "}");
-  CHECK_EQ(InlineCacheState::POLYMORPHIC, nexus.ic_state());
-  maps.clear();
-  nexus.ExtractMaps(&maps);
-  CHECK_EQ(static_cast<size_t>(v8_flags.max_valid_polymorphic_map_count),
-           maps.size());
-
   // Finally driven megamorphic.
   TryRunJS("f({ blarg: 3, gran: 3, torino: 10, foo: 2 })");
   CHECK_EQ(InlineCacheState::MEGAMORPHIC, nexus.ic_state());
@@ -758,7 +745,7 @@ TEST_F(FeedbackVectorTest, VectorStoreICBasic) {
   CHECK_EQ(InlineCacheState::MONOMORPHIC, nexus.ic_state());
 }
 
-TEST_F(FeedbackVectorTest, DefineNamedOwnIC) {
+TEST_F(FeedbackVectorTest, DefineNamedOwnInLiteralIC) {
   if (!i::v8_flags.use_ic) return;
   v8_flags.allow_natives_syntax = true;
 
@@ -780,6 +767,35 @@ TEST_F(FeedbackVectorTest, DefineNamedOwnIC) {
   CHECK_SLOT_KIND(helper, 0, FeedbackSlotKind::kLiteral);
   CHECK_SLOT_KIND(helper, 1, FeedbackSlotKind::kDefineNamedOwn);
   FeedbackNexus nexus(i_isolate(), feedback_vector, helper.slot(1));
+  CHECK_EQ(InlineCacheState::MONOMORPHIC, nexus.ic_state());
+}
+
+TEST_F(FeedbackVectorTest, DefineNamedOwnIC) {
+  if (!i::v8_flags.use_ic) return;
+  v8_flags.lazy_feedback_allocation.Set(false);
+
+  v8::HandleScope scope(v8_isolate());
+  Isolate* isolate = i_isolate();
+
+  TryRunJS(
+      "var C = class {"
+      "  a = 1;"
+      "};"
+      "new C();"
+      "new C();"
+      "new C();");
+  DirectHandle<JSFunction> c = GetFunction("C");
+  DirectHandle<JSFunction> initializer = Cast<JSFunction>(
+      JSReceiver::GetProperty(isolate, c,
+                              isolate->factory()->class_fields_symbol())
+          .ToHandleChecked());
+  // There should be one IC slot in the instance members initializer.
+  Handle<FeedbackVector> feedback_vector(initializer->feedback_vector(),
+                                         isolate);
+  FeedbackVectorHelper helper(feedback_vector);
+  CHECK_EQ(1, helper.slot_count());
+  CHECK_SLOT_KIND(helper, 0, FeedbackSlotKind::kDefineNamedOwn);
+  FeedbackNexus nexus(isolate, feedback_vector, helper.slot(0));
   CHECK_EQ(InlineCacheState::MONOMORPHIC, nexus.ic_state());
 }
 

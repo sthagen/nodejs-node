@@ -8,7 +8,6 @@ const {
   readFile,
 } = require('node:fs');
 const { Utf8Stream } = require('node:fs');
-const { join } = require('node:path');
 const { isMainThread } = require('node:worker_threads');
 
 tmpdir.refresh();
@@ -18,7 +17,7 @@ if (isMainThread) {
   process.umask(0o000);
 }
 function getTempFile() {
-  return join(tmpdir.path, `fastutf8stream-${process.pid}-${Date.now()}-${fileCounter++}.log`);
+  return tmpdir.resolve(`fastutf8stream-${process.pid}-${Date.now()}-${fileCounter++}.log`);
 }
 
 runTests(false);
@@ -85,13 +84,12 @@ function runTests(sync) {
       minLength: 5000,
       periodicFlush: common.platformTimeout(10),
     });
-    const timeout = setTimeout(
-      common.mustNotCall('periodic flush did not complete'),
-      common.platformTimeout(1000),
-    );
+    // Periodic flush timers are unrefed. Keep the event loop alive until the
+    // write completes, and let the test runner enforce the timeout.
+    const keepAlive = setInterval(() => {}, 1000);
 
     stream.once('drain', common.mustCall(() => {
-      clearTimeout(timeout);
+      clearInterval(keepAlive);
       stream.destroy();
       readFile(dest, 'utf8', common.mustSucceed((data) => {
         assert.strictEqual(data, 'periodic flush\n');

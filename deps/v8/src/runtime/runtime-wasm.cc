@@ -4,6 +4,8 @@
 
 #include <optional>
 
+#include "src/base/bits.h"
+#include "src/base/unique-array.h"
 #include "src/builtins/builtins-inl.h"
 #include "src/builtins/data-view-ops.h"
 #include "src/common/assert-scope.h"
@@ -120,7 +122,15 @@ RUNTIME_FUNCTION(Runtime_WasmWasmToJSObject) {
   HandleScope handle_scope(isolate);
   DCHECK_EQ(1, args.length());
   DirectHandle<Object> value(args[0], isolate);
-  return *wasm::WasmToJSObject(isolate, value);
+  return *wasm::WasmToJSObject(isolate, value, wasm::kUnshareStrings);
+}
+
+// Identical to Runtime_WasmWasmToJSObject, except it keeps shared strings.
+RUNTIME_FUNCTION(Runtime_WasmExternConvertAny) {
+  HandleScope handle_scope(isolate);
+  DCHECK_EQ(1, args.length());
+  DirectHandle<Object> value(args[0], isolate);
+  return *wasm::WasmToJSObject(isolate, value, wasm::kKeepSharedStrings);
 }
 
 // Parameters:
@@ -169,10 +179,13 @@ RUNTIME_FUNCTION(Runtime_WasmMemoryGrow) {
   return Smi::FromInt(ret);
 }
 
-RUNTIME_FUNCTION(Runtime_TrapHandlerThrowWasmError) {
-  CHECK(isolate->IsOnCentralStack());
-  HandleScope scope(isolate);
-  FrameFinder<WasmFrame> frame_finder(isolate, {StackFrame::EXIT});
+namespace {
+// Determines the trap message for trap handler traps by decoding the
+// instruction at the faulting bytecode position when MessageTemplate::kNone is
+// passed.
+MessageTemplate DetermineTrapHandlerMessage(Isolate* isolate) {
+  FrameFinder<WasmFrame> frame_finder(
+      isolate, {StackFrame::EXIT, StackFrame::WASM_DEBUG_BREAK});
   WasmFrame* frame = frame_finder.frame();
   int pos = frame->position();
 
@@ -191,22 +204,27 @@ RUNTIME_FUNCTION(Runtime_TrapHandlerThrowWasmError) {
                  &wire_bytes.begin()[pos])
              .first;
     // shared-everything atomic instructions.
-    if (op >= 0xFE4F) {
+    if (op >= 0xFE4F || op == wasm::kExprArrayWait) {
       message = MessageTemplate::kWasmTrapNullDereference;
     }
 #define CASE(name, ...) || op == wasm::kExpr##name
-    DCHECK_EQ(op >= 0xFE4F, false FOREACH_ATOMIC_GC_OPCODE(CASE));
+    DCHECK_EQ(op >= 0xFE4F || op == wasm::kExprArrayWait,
+              false FOREACH_ATOMIC_GC_OPCODE(CASE));
 #undef CASE
   }
-  return ThrowWasmError(isolate, message);
+  return message;
 }
+}  // namespace
 
 RUNTIME_FUNCTION(Runtime_ThrowWasmError) {
-  DCHECK(isolate->IsOnCentralStack());
+  CHECK(isolate->IsOnCentralStack());
   HandleScope scope(isolate);
   DCHECK_EQ(1, args.length());
-  int message_id = args.smi_value_at(0);
-  return ThrowWasmError(isolate, MessageTemplateFromInt(message_id));
+  MessageTemplate message = MessageTemplateFromInt(args.smi_value_at(0));
+  if (message == MessageTemplate::kNone) {
+    message = DetermineTrapHandlerMessage(isolate);
+  }
+  return ThrowWasmError(isolate, message);
 }
 
 RUNTIME_FUNCTION(Runtime_ThrowWasmStackOverflow) {
@@ -415,9 +433,7 @@ RUNTIME_FUNCTION(Runtime_WasmAllocateFeedbackVector) {
 
 RUNTIME_FUNCTION(Runtime_WasmLiftoffDeoptFinish) {
   HandleScope scope(isolate);
-  DCHECK_EQ(1, args.length());
-  DirectHandle<WasmTrustedInstanceData> trusted_instance_data(
-      TrustedCast<WasmTrustedInstanceData>(args[0]), isolate);
+  DCHECK_EQ(0, args.length());
   // Destroy the Deoptimizer object stored on the isolate.
   size_t deopt_frame_count = Deoptimizer::DeleteForWasm(isolate);
   size_t i = 0;
@@ -429,8 +445,11 @@ RUNTIME_FUNCTION(Runtime_WasmLiftoffDeoptFinish) {
   for (StackFrameIterator it(isolate); !it.done(); it.Advance()) {
     StackFrame* frame = it.frame();
     if (frame->is_wasm() && WasmFrame::cast(frame)->wasm_code()->is_liftoff()) {
+      WasmFrame* wasm_frame = WasmFrame::cast(frame);
+      DirectHandle<WasmTrustedInstanceData> trusted_instance_data(
+          wasm_frame->trusted_instance_data(), isolate);
       Address vector_address =
-          frame->fp() - WasmLiftoffFrameConstants::kFeedbackVectorOffset;
+          wasm_frame->fp() - WasmLiftoffFrameConstants::kFeedbackVectorOffset;
       Tagged<Object> feedback_slot_value(Memory<intptr_t>(vector_address));
       CHECK(feedback_slot_value.IsSmi());
       int declared_func_index = Cast<Smi>(feedback_slot_value).value();
@@ -479,10 +498,7 @@ void ReplaceJSToWasmWrapper(
   Tagged<JSFunction> external_function;
   CHECK(func_ref->internal(isolate)->try_get_external(&external_function));
   CHECK(external_function->shared()->HasWasmExportedFunctionData(isolate));
-  Tagged<WasmExportedFunctionData> function_data =
-      external_function->shared()->wasm_exported_function_data();
   external_function->UpdateCode(isolate, wrapper_code);
-  function_data->set_wrapper_code(wrapper_code);
 }
 }  // namespace
 
@@ -568,45 +584,7 @@ RUNTIME_FUNCTION(Runtime_TierUpWasmToJSWrapper) {
   isolate->set_context(import_data->native_context());
 
   const wasm::CanonicalSig* sig = import_data->sig();
-  DirectHandle<Object> origin(import_data->call_origin(), isolate);
   wasm::WasmCodeRefScope code_ref_scope;
-
-  if (IsWasmInternalFunction(*origin)) {
-    // The tierup for `WasmInternalFunction` is special, as there may not be an
-    // instance.
-    int expected_arity = static_cast<int>(sig->parameter_count());
-    wasm::ImportCallKind kind;
-    if (IsJSFunction(import_data->callable())) {
-      Tagged<SharedFunctionInfo> shared =
-          Cast<JSFunction>(import_data->callable())->shared();
-      expected_arity =
-          shared->internal_formal_parameter_count_without_receiver();
-      kind = wasm::ImportCallKind::kJSFunction;
-    } else {
-      kind = wasm::ImportCallKind::kUseCallBuiltin;
-    }
-    wasm::WasmImportWrapperCache* cache = wasm::GetWasmImportWrapperCache();
-    wasm::Suspend suspend = import_data->suspend();
-    std::shared_ptr<wasm::WasmWrapperHandle> wrapper_handle =
-        cache->GetCompiled(isolate, {kind, sig, expected_arity, suspend});
-    DCHECK_EQ(TrustedCast<WasmInternalFunction>(*origin)->call_target(),
-              wrapper_handle->code_pointer());
-    cache->PublishCounterUpdates(isolate);
-    return ReadOnlyRoots(isolate).undefined_value();
-  }
-
-#ifdef DEBUG
-  int table_slot = import_data->table_slot();
-  DirectHandle<WasmDispatchTable> dispatch_table;
-  DirectHandle<WasmDispatchTableForImports> dispatch_table_for_imports;
-  if (IsWasmDispatchTable(*origin)) {
-    dispatch_table = TrustedCast<WasmDispatchTable>(origin);
-    DCHECK_EQ(sig->index(), dispatch_table->sig(table_slot));
-  } else {
-    dispatch_table_for_imports =
-        CheckedCast<WasmDispatchTableForImports>(origin);
-  }
-#endif  // DEBUG
 
   // Compile a wrapper for the target callable.
   DirectHandle<JSReceiver> callable(Cast<JSReceiver>(import_data->callable()),
@@ -623,29 +601,16 @@ RUNTIME_FUNCTION(Runtime_TierUpWasmToJSWrapper) {
   callable = resolved.callable();  // Update to ultimate target.
   DCHECK_NE(wasm::ImportCallKind::kLinkError, kind);
   int expected_arity = static_cast<int>(sig->parameter_count());
-  if (kind == wasm::ImportCallKind ::kJSFunction) {
+  if (kind == wasm::ImportCallKind::kJSFunction) {
     expected_arity = Cast<JSFunction>(callable)
                          ->shared()
                          ->internal_formal_parameter_count_without_receiver();
   }
 
-  // Lookup or compile a wrapper.
+  // Lookup or compile a wrapper. The returned wrapper handle is not needed
+  // because GetCompiled updates the code pointer table entry in-place.
   wasm::WasmImportWrapperCache* cache = wasm::GetWasmImportWrapperCache();
-  std::shared_ptr<wasm::WasmWrapperHandle> wrapper_handle =
-      cache->GetCompiled(isolate, {kind, sig, expected_arity, suspend});
-
-#ifdef DEBUG
-  // Check consistency of the dispatch table's target code pointer. The code
-  // pointer is owned by the import wrapper cache and was updated when compiling
-  // the wrapper.
-  if (!dispatch_table.is_null()) {
-    DCHECK_EQ(dispatch_table->target(table_slot),
-              wrapper_handle->code_pointer());
-  } else {
-    DCHECK_EQ(dispatch_table_for_imports->target(table_slot),
-              wrapper_handle->code_pointer());
-  }
-#endif  // DEBUG
+  cache->GetCompiled(isolate, {kind, sig, expected_arity, suspend});
 
   cache->PublishCounterUpdates(isolate);
 
@@ -769,14 +734,15 @@ RUNTIME_FUNCTION(Runtime_WasmI64AtomicWait) {
                                     timeout_ns->AsInt64());
 }
 
-RUNTIME_FUNCTION(Runtime_WasmManagedObjectWait) {
-  HandleScope scope(isolate);
-  DCHECK_EQ(5, args.length());
-  Tagged<HeapObject> object = Cast<HeapObject>(args[0]);
-  int field_offset = args.smi_value_at(1);
-  int32_t expected_value = static_cast<int32_t>(args.number_value_at(2));
-  Tagged<HeapObject> waitqueue = Cast<HeapObject>(args[3]);
-  Tagged<BigInt> timeout_ns = Cast<BigInt>(args[4]);
+namespace {
+template <typename T>
+Tagged<Object> WasmManagedObjectWait(Isolate* isolate,
+                                     Tagged<HeapObject> object,
+                                     int field_offset, T expected_value,
+                                     Tagged<HeapObject> waitqueue,
+                                     Tagged<BigInt> timeout_ns) {
+  TSAN_ACQUIRE(object.address());
+  TSAN_ACQUIRE(waitqueue.address());
 
   if (!v8_flags.wasm_skip_null_checks &&
       (object == ReadOnlyRoots(isolate).wasm_null() ||
@@ -785,15 +751,57 @@ RUNTIME_FUNCTION(Runtime_WasmManagedObjectWait) {
   }
 
   if (!HeapLayout::InAnySharedSpace(object) || !isolate->allow_atomics_wait()) {
+    const char* op_name = IsWasmStruct(object) ? "struct.wait" : "array.wait";
     return ThrowWasmError(
         isolate, MessageTemplate::kAtomicsOperationNotAllowed,
-        {isolate->factory()->NewStringFromAsciiChecked("struct.wait")});
+        {isolate->factory()->NewStringFromAsciiChecked(op_name)});
   }
 
-  return FutexEmulation::WaitWasmManagedObject(
+  return FutexEmulation::WaitWasmManagedObject<T>(
       isolate, object, field_offset,
       Cast<Managed<FutexManagedObjectWaitList>>(waitqueue), expected_value,
       timeout_ns->AsInt64());
+}
+}  // namespace
+
+RUNTIME_FUNCTION(Runtime_WasmManagedObjectWait32) {
+  HandleScope scope(isolate);
+  DCHECK_EQ(5, args.length());
+  Tagged<HeapObject> object = Cast<HeapObject>(args[0]);
+  int field_offset = args.smi_value_at(1);
+  int32_t expected_value = static_cast<int32_t>(args.number_value_at(2));
+  Tagged<HeapObject> waitqueue = Cast<HeapObject>(args[3]);
+  Tagged<BigInt> timeout_ns = Cast<BigInt>(args[4]);
+
+  return WasmManagedObjectWait<int32_t>(isolate, object, field_offset,
+                                        expected_value, waitqueue, timeout_ns);
+}
+
+RUNTIME_FUNCTION(Runtime_WasmManagedObjectWait64) {
+  HandleScope scope(isolate);
+  DCHECK_EQ(5, args.length());
+  Tagged<HeapObject> object = Cast<HeapObject>(args[0]);
+  int field_offset = args.smi_value_at(1);
+  Tagged<BigInt> expected_value = Cast<BigInt>(args[2]);
+  Tagged<HeapObject> waitqueue = Cast<HeapObject>(args[3]);
+  Tagged<BigInt> timeout_ns = Cast<BigInt>(args[4]);
+
+  return WasmManagedObjectWait<int64_t>(isolate, object, field_offset,
+                                        expected_value->AsInt64(), waitqueue,
+                                        timeout_ns);
+}
+
+RUNTIME_FUNCTION(Runtime_WasmManagedObjectWaitRef) {
+  HandleScope scope(isolate);
+  DCHECK_EQ(5, args.length());
+  Tagged<HeapObject> object = Cast<HeapObject>(args[0]);
+  int field_offset = args.smi_value_at(1);
+  Tagged<Object> expected_value = args[2];
+  Tagged<HeapObject> waitqueue = Cast<HeapObject>(args[3]);
+  Tagged<BigInt> timeout_ns = Cast<BigInt>(args[4]);
+
+  return WasmManagedObjectWait<Tagged<Object>>(
+      isolate, object, field_offset, expected_value, waitqueue, timeout_ns);
 }
 
 RUNTIME_FUNCTION(Runtime_WasmWaitqueueNew) {
@@ -854,7 +862,8 @@ RUNTIME_FUNCTION(Runtime_WasmFunctionTableGet) {
       Cast<WasmTableObject>(trusted_instance_data->tables()->get(table_index)),
       isolate);
   // We only use the runtime call for lazily initialized function references.
-  DCHECK(table->unsafe_type().ref_type_kind() == wasm::RefTypeKind::kFunction);
+  DCHECK(trusted_instance_data->dispatch_table(table_index) !=
+         *isolate->factory()->empty_wasm_dispatch_table());
 
   if (!table->is_in_bounds(entry_index)) {
     return ThrowWasmError(isolate, MessageTemplate::kWasmTrapTableOutOfBounds);
@@ -876,7 +885,8 @@ RUNTIME_FUNCTION(Runtime_WasmFunctionTableSet) {
       Cast<WasmTableObject>(trusted_instance_data->tables()->get(table_index)),
       isolate);
   // We only use the runtime call for lazily initialized function references.
-  DCHECK(table->unsafe_type().ref_type_kind() == wasm::RefTypeKind::kFunction);
+  DCHECK(trusted_instance_data->dispatch_table(table_index) !=
+         *isolate->factory()->empty_wasm_dispatch_table());
 
   if (!table->is_in_bounds(entry_index)) {
     return ThrowWasmError(isolate, MessageTemplate::kWasmTrapTableOutOfBounds);
@@ -1028,6 +1038,7 @@ bool ExecuteWasmDebugBreaks(
     DCHECK(!trusted_instance_data->break_on_entry());
     if (!maybe_on_entry_breakpoints.is_null()) {
       isolate->debug()->OnInstrumentationBreak();
+      if (isolate->debug()->IsRestartFrameScheduled()) return true;
       paused_on_instrumentation = true;
     }
   }
@@ -1035,9 +1046,12 @@ bool ExecuteWasmDebugBreaks(
   if (debug_info->IsStepping(frame) && !debug_info->IsFrameBlackboxed(frame)) {
     debug_info->ClearStepping(isolate);
     StepAction step_action = isolate->debug()->last_step_action();
+    v8::debug::BreakReasons break_reasons =
+        isolate->debug()->scheduled_break_on_next_function_call();
     isolate->debug()->ClearStepping();
+    if (isolate->debug()->ContinueSteppingIfSkipped(step_action)) return true;
     isolate->debug()->OnDebugBreak(isolate->factory()->empty_fixed_array(),
-                                   step_action);
+                                   step_action, break_reasons);
     return true;
   }
 
@@ -1078,6 +1092,10 @@ RUNTIME_FUNCTION(Runtime_WasmDebugBreak) {
     debug_info->ClearStepping(frame);
   }
 
+  if (isolate->debug()->IsRestartFrameScheduled()) {
+    return isolate->TerminateExecution();
+  }
+
   // Execute a stack check before leaving this function. This is to handle any
   // interrupts set by the debugger (e.g. termination), but also to execute Wasm
   // code GC to get rid of temporarily created Wasm code.
@@ -1094,18 +1112,10 @@ RUNTIME_FUNCTION(Runtime_WasmDebugBreak) {
   return ReadOnlyRoots(isolate).undefined_value();
 }
 
-// Assumes copy ranges are in-bounds and copy length > 0.
-// TODO(manoskouk): Unify part of this with the implementation in
-// wasm-extern-refs.cc
-RUNTIME_FUNCTION(Runtime_WasmArrayCopy) {
-  SealHandleScope shs(isolate);
-  DisallowGarbageCollection no_gc;
-  DCHECK_EQ(5, args.length());
-  Tagged<WasmArray> dst_array = Cast<WasmArray>(args[0]);
-  uint32_t dst_index = args.positive_smi_value_at(1);
-  Tagged<WasmArray> src_array = Cast<WasmArray>(args[2]);
-  uint32_t src_index = args.positive_smi_value_at(3);
-  uint32_t length = args.positive_smi_value_at(4);
+namespace {
+DISABLE_TSAN Tagged<Object> WasmArrayCopyImpl(
+    Isolate* isolate, Tagged<WasmArray> dst_array, uint32_t dst_index,
+    Tagged<WasmArray> src_array, uint32_t src_index, uint32_t length) {
   DCHECK_GT(length, 0);
   bool overlapping_ranges =
       dst_array.ptr() == src_array.ptr() &&
@@ -1135,6 +1145,23 @@ RUNTIME_FUNCTION(Runtime_WasmArrayCopy) {
   }
   return ReadOnlyRoots(isolate).undefined_value();
 }
+}  // namespace
+
+// Assumes copy ranges are in-bounds and copy length > 0.
+// TODO(manoskouk): Unify part of this with the implementation in
+// wasm-extern-refs.cc
+RUNTIME_FUNCTION(Runtime_WasmArrayCopy) {
+  SealHandleScope shs(isolate);
+  DisallowGarbageCollection no_gc;
+  DCHECK_EQ(5, args.length());
+  Tagged<WasmArray> dst_array = Cast<WasmArray>(args[0]);
+  uint32_t dst_index = args.positive_smi_value_at(1);
+  Tagged<WasmArray> src_array = Cast<WasmArray>(args[2]);
+  uint32_t src_index = args.positive_smi_value_at(3);
+  uint32_t length = args.positive_smi_value_at(4);
+  return WasmArrayCopyImpl(isolate, dst_array, dst_index, src_array, src_index,
+                           length);
+}
 
 RUNTIME_FUNCTION(Runtime_WasmAllocateDescriptorStruct) {
   HandleScope scope(isolate);
@@ -1144,19 +1171,24 @@ RUNTIME_FUNCTION(Runtime_WasmAllocateDescriptorStruct) {
   DirectHandle<Map> map{Cast<Map>(args[1]), isolate};
   wasm::ModuleTypeIndex type_index{args.positive_smi_value_at(2)};
   DirectHandle<Object> first_field{args[3], isolate};
+  if (v8_flags.wasm_merged_descriptors) {
+    return *WasmCustomMap::AllocateUninitialized(isolate, trusted_data,
+                                                 type_index, map, first_field);
+  }
   return *WasmStruct::AllocateDescriptorUninitialized(
       isolate, trusted_data, type_index, map, first_field);
 }
 
 RUNTIME_FUNCTION(Runtime_WasmArrayNewSegment) {
   HandleScope scope(isolate);
-  DCHECK_EQ(5, args.length());
+  DCHECK_EQ(6, args.length());
   DirectHandle<WasmTrustedInstanceData> trusted_instance_data(
       TrustedCast<WasmTrustedInstanceData>(args[0]), isolate);
-  uint32_t segment_index = args.positive_smi_value_at(1);
-  uint32_t offset = args.positive_smi_value_at(2);
-  uint32_t length = args.positive_smi_value_at(3);
-  DirectHandle<Map> rtt(Cast<Map>(args[4]), isolate);
+  bool is_numeric = args.positive_smi_value_at(1) == 0;
+  uint32_t segment_index = args.positive_smi_value_at(2);
+  uint32_t offset = args.positive_smi_value_at(3);
+  uint32_t length = args.positive_smi_value_at(4);
+  DirectHandle<Map> rtt(Cast<Map>(args[5]), isolate);
 
   Tagged<WasmTypeInfo> type_info = rtt->wasm_type_info();
   wasm::CanonicalValueType element_type = type_info->element_type();
@@ -1170,8 +1202,9 @@ RUNTIME_FUNCTION(Runtime_WasmArrayNewSegment) {
     return ThrowWasmError(isolate, MessageTemplate::kWasmTrapArrayTooLarge);
   }
 
-  if (element_type.is_numeric()) {
-    // No chance of overflow due to the check above.
+  if (is_numeric) {
+    DCHECK(element_type.is_numeric());
+    // No chance of overflow due to the check a few lines above.
     uint32_t length_in_bytes = length * element_size;
 
     wasm::WireBytesRef segment_source =
@@ -1188,6 +1221,7 @@ RUNTIME_FUNCTION(Runtime_WasmArrayNewSegment) {
     return *isolate->factory()->NewWasmArrayFromMemory(length, rtt, allocation,
                                                        element_type, source);
   } else {
+    DCHECK(element_type.is_ref());
     DirectHandle<Object> elem_segment_raw(
         trusted_instance_data->element_segments()->get(segment_index), isolate);
     const wasm::WasmElemSegment* module_elem_segment =
@@ -1216,21 +1250,17 @@ RUNTIME_FUNCTION(Runtime_WasmArrayNewSegment) {
   }
 }
 
-RUNTIME_FUNCTION(Runtime_WasmArrayInitSegment) {
-  HandleScope scope(isolate);
-  DCHECK_EQ(6, args.length());
-  DirectHandle<WasmTrustedInstanceData> trusted_instance_data(
-      TrustedCast<WasmTrustedInstanceData>(args[0]), isolate);
-  uint32_t segment_index = args.positive_smi_value_at(1);
-  DirectHandle<WasmArray> array(Cast<WasmArray>(args[2]), isolate);
-  uint32_t array_index = args.positive_smi_value_at(3);
-  uint32_t segment_offset = args.positive_smi_value_at(4);
-  uint32_t length = args.positive_smi_value_at(5);
-
+namespace {
+DISABLE_TSAN Tagged<Object> WasmArrayInitSegmentImpl(
+    Isolate* isolate,
+    DirectHandle<WasmTrustedInstanceData> trusted_instance_data,
+    bool is_numeric, uint32_t segment_index, DirectHandle<WasmArray> array,
+    uint32_t array_index, uint32_t segment_offset, uint32_t length) {
   wasm::CanonicalValueType element_type =
       array->map()->wasm_type_info()->element_type();
 
-  if (element_type.is_numeric()) {
+  if (is_numeric) {
+    DCHECK(element_type.is_numeric());
     if (!base::IsInBounds<uint32_t>(array_index, length, array->length())) {
       return ThrowWasmError(isolate,
                             MessageTemplate::kWasmTrapArrayOutOfBounds);
@@ -1261,6 +1291,7 @@ RUNTIME_FUNCTION(Runtime_WasmArrayInitSegment) {
 #endif
     return *isolate->factory()->undefined_value();
   } else {
+    DCHECK(element_type.is_ref());
     DirectHandle<Object> elem_segment_raw(
         trusted_instance_data->element_segments()->get(segment_index), isolate);
     const wasm::WasmElemSegment* module_elem_segment =
@@ -1301,6 +1332,23 @@ RUNTIME_FUNCTION(Runtime_WasmArrayInitSegment) {
     return *isolate->factory()->undefined_value();
   }
 }
+}  // namespace
+
+RUNTIME_FUNCTION(Runtime_WasmArrayInitSegment) {
+  HandleScope scope(isolate);
+  DCHECK_EQ(7, args.length());
+  DirectHandle<WasmTrustedInstanceData> trusted_instance_data(
+      TrustedCast<WasmTrustedInstanceData>(args[0]), isolate);
+  bool is_numeric = args.positive_smi_value_at(1) == 0;
+  uint32_t segment_index = args.positive_smi_value_at(2);
+  DirectHandle<WasmArray> array(Cast<WasmArray>(args[3]), isolate);
+  uint32_t array_index = args.positive_smi_value_at(4);
+  uint32_t segment_offset = args.positive_smi_value_at(5);
+  uint32_t length = args.positive_smi_value_at(6);
+  return WasmArrayInitSegmentImpl(isolate, trusted_instance_data, is_numeric,
+                                  segment_index, array, array_index,
+                                  segment_offset, length);
+}
 
 // Allocate a new suspender, and prepare for stack switching by updating the
 // active continuation, active suspender and stack limit.
@@ -1321,15 +1369,6 @@ RUNTIME_FUNCTION(Runtime_WasmAllocateSuspender) {
   if (v8_flags.wasm_wasmfx) {
     // For now JSPI does not use the WasmStackObject, and it is only set here
     // because it is expected by WasmFX.
-    // TODO(thibaudm): We could consider using this object for JSPI too as an
-    // indirection between the WasmSuspenderObjects and the StackMemory. This
-    // would have roughly the same benefits as for WasmFX:
-    // - We would only need to allocate and manage a single EPT entry per
-    // StackMemory,
-    // - It would be easier to track ownership of the StackMemory and ensure
-    // that there is no UAF. In particular the StackMemory could track its
-    // (unique) EPT entry via {EPT::ManagedResource} and zap it when the
-    // resource is freed.
     target_stack->set_stack_obj(
         *isolate->factory()->NewWasmStackObject(target_stack.get()));
   }
@@ -1337,15 +1376,12 @@ RUNTIME_FUNCTION(Runtime_WasmAllocateSuspender) {
   // Update the suspender state.
   Tagged<WasmSuspenderObject> active_suspender =
       isolate->isolate_data()->active_suspender();
-  if (v8_flags.wasm_wasmfx) {
-    // The active suspender is about to become inactive. Record the currently
-    // active stack (which may have changed due to WasmFX) for when we
-    // return to this suspender.
-    active_suspender->set_stack(isolate,
-                                isolate->isolate_data()->active_stack());
-  }
+  // The active suspender is about to become inactive. Record the currently
+  // active stack for when we return to this suspender.
+  DCHECK_NULL(active_suspender->stack());
+  active_suspender->set_stack(isolate->isolate_data()->active_stack());
   suspender->set_parent(active_suspender);
-  suspender->set_stack(isolate, target_stack.get());
+  suspender->set_stack(target_stack.get());
   // The active stack is updated in {Isolate::SwitchStacks}.
   isolate->isolate_data()->set_active_suspender(*suspender);
 
@@ -1488,8 +1524,6 @@ class PrototypesSetup : public wasm::Decoder {
         return ReadOnlyRoots(isolate()).exception();
       }
 
-      bool fast_path = CheckFastPathEligibility(prototype);
-
       uint32_t has_constructor = consume_u32v("constructor");
       if (!ok()) break;
 
@@ -1557,13 +1591,40 @@ class PrototypesSetup : public wasm::Decoder {
                 "too many methods in configureAll")));
         return ReadOnlyRoots(isolate()).exception();
       }
+      // Important: installing {constructor} on {constructors} can invoke
+      // user code. Only determine fast path eligibility after that.
+      bool fast_path = false;
       DirectHandle<NameDictionary> dictionary;
       if (!prototype_is_null) {
         if (IsJSObject(*prototype)) {
           DirectHandle<JSObject> proto = Cast<JSObject>(prototype);
+          if (!proto->map()->is_prototype_map()) {
+            // Important for correctness: switch to a non-shared map.
+            // Important for performance: switch to dictionary mode.
+            JSObject::OptimizeAsPrototype(proto);
+          } else {
+            // Prepare the fast path by invalidating any ICs that might already
+            // rely on this prototype.
+            JSObject::InvalidatePrototypeChains(proto->map());
+          }
           ToDictionaryMode(proto, num_methods);
-          if (fast_path) {
+          DisallowGarbageCollection using_plain_tagged_values;
+          Tagged<Map> map = proto->map();
+          if (map->instance_type() == JS_OBJECT_TYPE) {
+            if constexpr (V8_ENABLE_SWISS_NAME_DICTIONARY_BOOL) {
+              // Support for swiss name dictionaries isn't implemented here yet.
+              UNIMPLEMENTED();
+            }
+            // JS_OBJECT_TYPE implies no access checks or interceptors.
+            DCHECK(!map->is_access_check_needed());
+            DCHECK(!map->has_indexed_interceptor());
+            DCHECK(!map->has_named_interceptor());
+            DCHECK(!IsJSGlobalObject(*proto));
+            DCHECK(map->is_dictionary_map());
             dictionary = handle(proto->property_dictionary(), isolate_);
+            if (map->is_extensible() && dictionary->NumberOfElements() == 0) {
+              fast_path = true;
+            }
           }
         }
       } else if (num_methods > 0) {
@@ -1592,8 +1653,7 @@ class PrototypesSetup : public wasm::Decoder {
         context->SetNoCell(wasm::kMethodWrapperContextSlot, *function);
         function =
             Factory::JSFunctionBuilder{isolate_, method_wrapper(), context}
-                .set_map(
-                    isolate_->strict_function_with_readonly_prototype_map())
+                .set_map(isolate_->function_with_readonly_prototype_map())
                 .Build();
         // For nicer stack traces, we could call
         //   JSFunction::SetName(..., function, name, ...);
@@ -1601,7 +1661,7 @@ class PrototypesSetup : public wasm::Decoder {
         // to hide the wrappers on stack traces instead.
         // Note to our future selves: if we wanted names, the most performant
         // way would likely be to add a pre-created
-        //   strict_function_with_NAME_AND_readonly_prototype_map
+        //   function_with_NAME_AND_readonly_prototype_map
         // and use that for these wrappers, to avoid needing individual SFIs
         // for storing their names.
 
@@ -1700,11 +1760,10 @@ class PrototypesSetup : public wasm::Decoder {
     if (HasMorePrototypes()) error("unconsumed prototypes");
     if (more()) error("unconsumed data");
     if (!ok()) {
-      DirectHandle<String> message =
-          isolate()
-              ->factory()
-              ->NewStringFromUtf8(base::VectorOf(error().message()))
-              .ToHandleChecked();
+      DirectHandle<String> message = isolate()
+                                         ->factory()
+                                         ->NewStringFromUtf8(error().message())
+                                         .ToHandleChecked();
       DirectHandle<JSObject> error = isolate()->factory()->NewError(
           isolate()->wasm_runtime_error_function(), message);
       return isolate()->Throw(*error);
@@ -1764,17 +1823,7 @@ class PrototypesSetup : public wasm::Decoder {
           ThrowWasmError(isolate_, MessageTemplate::kWasmTrapIllegalCast);
           return {};
         }
-        DirectHandle<JSObject> proto = Cast<JSObject>(heap_proto);
-        if (!proto->map()->is_prototype_map()) {
-          // Important for correctness: switch to a non-shared map.
-          // Important for performance: switch to dictionary mode.
-          JSObject::OptimizeAsPrototype(proto);
-        } else {
-          // Prepare the fast path by invalidating any ICs that might already
-          // rely on this prototype.
-          JSObject::InvalidatePrototypeChains(proto->map());
-        }
-        return proto;
+        return Cast<JSObject>(heap_proto);
       }
       if (IsJSReceiver(*heap_proto)) {
         return Cast<JSReceiver>(heap_proto);
@@ -1848,7 +1897,7 @@ class PrototypesSetup : public wasm::Decoder {
     sfi->set_language_mode(LanguageMode::kStrict);
     DirectHandle<JSFunction> constructor =
         Factory::JSFunctionBuilder{isolate_, sfi, context}
-            .set_map(isolate_->strict_function_with_readonly_prototype_map())
+            .set_map(isolate_->function_with_readonly_prototype_map())
             .Build();
     constructor->set_prototype_or_initial_map(*prototype, kReleaseStore);
 
@@ -1876,33 +1925,6 @@ class PrototypesSetup : public wasm::Decoder {
       return {};
     }
     return constructor;
-  }
-
-  // Fast path, skipping the LookupIterator.
-  bool CheckFastPathEligibility(DirectHandle<JSReceiver> prototype) {
-    if constexpr (V8_ENABLE_SWISS_NAME_DICTIONARY_BOOL) {
-      // Support for swiss name dictionaries isn't implemented here yet.
-      UNIMPLEMENTED();
-    }
-    if (prototype.is_null()) return false;
-    Tagged<Map> map = prototype->map();
-    if (map->instance_type() != JS_OBJECT_TYPE) return false;
-    if (!map->is_extensible()) return false;
-    // JS_OBJECT_TYPE implies no access checks or interceptors.
-    DCHECK(!map->is_access_check_needed());
-    DCHECK(!map->has_indexed_interceptor());
-    DCHECK(!map->has_named_interceptor());
-    DCHECK(!IsJSGlobalObject(*prototype));
-    if (map->is_dictionary_map()) {
-      if (Cast<JSObject>(prototype)
-              ->property_dictionary()
-              ->NumberOfElements() != 0) {
-        return false;
-      }
-    } else {
-      if (map->NumberOfOwnDescriptors() != 0) return false;
-    }
-    return true;
   }
 
   bool MayBeArrayIndex(base::Vector<const uint8_t> name) {
@@ -2122,6 +2144,14 @@ MaybeDirectHandle<FixedArray> GetElementSegment(
           isolate};
 }
 
+// Returns the canonical rtt map at `index`, or an arbitrary non-map value if
+// the weak slot is cleared or was never set.
+Tagged<Object> CanonicalRttMap(Isolate* isolate, uint32_t index) {
+  // Slots hold a weak Map, undefined, or a cleared reference; never a Smi.
+  return MakeStrong(Cast<MaybeWeak<HeapObject>>(
+      isolate->heap()->wasm_canonical_rtts()->get(index)));
+}
+
 }  // namespace
 
 RUNTIME_FUNCTION(Runtime_WasmConfigureAllPrototypes) {
@@ -2137,15 +2167,12 @@ RUNTIME_FUNCTION(Runtime_WasmConfigureAllPrototypes) {
   DirectHandle<WasmArray> data(Cast<WasmArray>(args[2]), isolate);
   DirectHandle<Object> constructors(args[3], isolate);
   {
-    Tagged<Object> expected_prototypes_map =
-        MakeStrong(isolate->heap()->wasm_canonical_rtts()->get(
-            wasm::TypeCanonicalizer::kPredefinedArrayExternRefIndex.index));
-    Tagged<Object> expected_functions_map =
-        MakeStrong(isolate->heap()->wasm_canonical_rtts()->get(
-            wasm::TypeCanonicalizer::kPredefinedArrayFuncRefIndex.index));
-    Tagged<Object> expected_data_map =
-        MakeStrong(isolate->heap()->wasm_canonical_rtts()->get(
-            wasm::TypeCanonicalizer::kPredefinedArrayI8Index.index));
+    Tagged<Object> expected_prototypes_map = CanonicalRttMap(
+        isolate, wasm::TypeCanonicalizer::kPredefinedArrayExternRefIndex.index);
+    Tagged<Object> expected_functions_map = CanonicalRttMap(
+        isolate, wasm::TypeCanonicalizer::kPredefinedArrayFuncRefIndex.index);
+    Tagged<Object> expected_data_map = CanonicalRttMap(
+        isolate, wasm::TypeCanonicalizer::kPredefinedArrayI8Index.index);
     if (prototypes->map() != expected_prototypes_map ||
         functions->map() != expected_functions_map ||
         data->map() != expected_data_map) {
@@ -2156,14 +2183,14 @@ RUNTIME_FUNCTION(Runtime_WasmConfigureAllPrototypes) {
   // Arrays on the heap can move on GC, so we create an immovable copy of
   // the data we'll need to decode.
   uint32_t length = data->length();
-  base::OwnedVector<uint8_t> immovable_data;
+  base::UniqueArray<uint8_t> immovable_data;
   if (length) {
-    immovable_data = base::OwnedCopyOf(
+    immovable_data = base::UniqueCopyOf(
         reinterpret_cast<const uint8_t*>(data->ElementAddress(0)), length);
   }
 
-  PrototypesSetup_Arrays decoder(isolate, immovable_data.as_vector(),
-                                 prototypes, functions);
+  PrototypesSetup_Arrays decoder(isolate, immovable_data.as_span(), prototypes,
+                                 functions);
   return decoder.SetupPrototypes(constructors);
 }
 
@@ -2273,8 +2300,7 @@ RUNTIME_FUNCTION(Runtime_WasmCastToSpecialPrimitiveArray) {
                     : wasm::TypeCanonicalizer::kPredefinedArrayI8Index)
           : (shared ? wasm::TypeCanonicalizer::kPredefinedArrayI16SharedIndex
                     : wasm::TypeCanonicalizer::kPredefinedArrayI16Index);
-  Tagged<Object> expected_map =
-      MakeStrong(isolate->heap()->wasm_canonical_rtts()->get(expected.index));
+  Tagged<Object> expected_map = CanonicalRttMap(isolate, expected.index);
   // If the expected_map has been cleared or never even created, then there's
   // no chance of a match anyway.
   if (obj->map() != expected_map) {
@@ -2325,6 +2351,8 @@ RUNTIME_FUNCTION(Runtime_WasmStringNewWtf8Array) {
   uint32_t start = NumberToUint32(args[2]);
   uint32_t end = NumberToUint32(args[3]);
 
+  TSAN_ACQUIRE(array->address());
+
   MaybeDirectHandle<v8::internal::String> result_string =
       isolate->factory()->NewStringFromUtf8(array, start, end, config);
   if (config.variant() == unibrow::Utf8Variant::kUtf8NoTrap) {
@@ -2373,6 +2401,8 @@ RUNTIME_FUNCTION(Runtime_WasmStringNewWtf16Array) {
   uint32_t end = NumberToUint32(args[2]);
   UnicodeConfig config(args.positive_smi_value_at(3));
 
+  TSAN_ACQUIRE(array->address());
+
   RETURN_RESULT_OR_TRAP(
       isolate->factory()->NewStringFromUtf16(array, start, end, config));
 }
@@ -2394,6 +2424,8 @@ RUNTIME_FUNCTION(Runtime_WasmSubstringShared) {
   DirectHandle<String> string(Cast<String>(args[0]), isolate);
   uint32_t start = args.positive_smi_value_at(1);
   uint32_t length = args.positive_smi_value_at(2);
+
+  // TSAN_ACQUIRE has been called in the Torque builtin.
 
   return *isolate->factory()->NewCopiedSubstringShared(string, start, length);
 }
@@ -2589,6 +2621,8 @@ RUNTIME_FUNCTION(Runtime_WasmStringMeasureUtf8) {
   HandleScope scope(isolate);
   DirectHandle<String> string(Cast<String>(args[0]), isolate);
 
+  TSAN_ACQUIRE(string->address());
+
   string = String::Flatten(isolate, string);
   uint32_t length;
   {
@@ -2614,6 +2648,8 @@ RUNTIME_FUNCTION(Runtime_WasmStringMeasureWtf8) {
   DCHECK_EQ(1, args.length());
   HandleScope scope(isolate);
   DirectHandle<String> string(Cast<String>(args[0]), isolate);
+
+  TSAN_ACQUIRE(string->address());
 
   uint32_t length = MeasureWtf8(isolate, string);
   return *isolate->factory()->NewNumberFromUint(length);
@@ -2643,14 +2679,10 @@ RUNTIME_FUNCTION(Runtime_WasmStringEncodeWtf8) {
                     MessageTemplate::kWasmTrapMemOutOfBounds);
 }
 
-RUNTIME_FUNCTION(Runtime_WasmStringEncodeWtf8Array) {
-  DCHECK_EQ(4, args.length());
-  HandleScope scope(isolate);
-  uint32_t utf8_variant_value = args.positive_smi_value_at(0);
-  DirectHandle<String> string(Cast<String>(args[1]), isolate);
-  DirectHandle<WasmArray> array(Cast<WasmArray>(args[2]), isolate);
-  uint32_t start = NumberToUint32(args[3]);
-
+namespace {
+DISABLE_TSAN Tagged<Object> WasmStringEncodeWtf8ArrayImpl(
+    Isolate* isolate, uint32_t utf8_variant_value, DirectHandle<String> string,
+    DirectHandle<WasmArray> array, uint32_t start) {
   DCHECK(utf8_variant_value <=
          static_cast<uint32_t>(unibrow::Utf8Variant::kLastUtf8Variant));
   auto utf8_variant = static_cast<unibrow::Utf8Variant>(utf8_variant_value);
@@ -2661,12 +2693,28 @@ RUNTIME_FUNCTION(Runtime_WasmStringEncodeWtf8Array) {
   return EncodeWtf8(isolate, utf8_variant, string, get_writable_bytes, start,
                     MessageTemplate::kWasmTrapArrayOutOfBounds);
 }
+}  // namespace
+
+RUNTIME_FUNCTION(Runtime_WasmStringEncodeWtf8Array) {
+  DCHECK_EQ(4, args.length());
+  HandleScope scope(isolate);
+  uint32_t utf8_variant_value = args.positive_smi_value_at(0);
+  DirectHandle<String> string(Cast<String>(args[1]), isolate);
+  DirectHandle<WasmArray> array(Cast<WasmArray>(args[2]), isolate);
+  uint32_t start = NumberToUint32(args[3]);
+
+  return WasmStringEncodeWtf8ArrayImpl(isolate, utf8_variant_value, string,
+                                       array, start);
+}
 
 RUNTIME_FUNCTION(Runtime_WasmStringToUtf8Array) {
   DCHECK_EQ(2, args.length());
   HandleScope scope(isolate);
   DirectHandle<String> string(Cast<String>(args[0]), isolate);
   int32_t shared = args.smi_value_at(1);
+
+  TSAN_ACQUIRE(string->address());
+
   uint32_t length = MeasureWtf8(isolate, string);
   constexpr int kElemSize = wasm::kWasmI8.value_kind_size();
   if (length > static_cast<uint32_t>(WasmArray::MaxLength(kElemSize))) {
@@ -2714,6 +2762,8 @@ RUNTIME_FUNCTION(Runtime_WasmStringEncodeWtf16) {
   uint32_t start = args.positive_smi_value_at(4);
   uint32_t length = args.positive_smi_value_at(5);
 
+  TSAN_ACQUIRE(string.address());
+
   DCHECK(base::IsInBounds<uint32_t>(start, length, string->length()));
 
   size_t mem_size = trusted_instance_data->memory_size(memory);
@@ -2727,27 +2777,25 @@ RUNTIME_FUNCTION(Runtime_WasmStringEncodeWtf16) {
     return ThrowWasmError(isolate, MessageTemplate::kWasmTrapUnalignedAccess);
   }
 
-#if defined(V8_TARGET_LITTLE_ENDIAN)
   uint16_t* dst = reinterpret_cast<uint16_t*>(
       trusted_instance_data->memory_base(memory) + offset);
   String::WriteToFlat(string, dst, start, length);
+#if defined(V8_TARGET_BIG_ENDIAN)
+  for (uint32_t i = 0; i < length; i++) {
+    dst[i] = base::bits::ByteReverse16(dst[i]);
+  }
+#endif
 
   return Smi::zero();  // Unused.
-#elif defined(V8_TARGET_BIG_ENDIAN)
-  // TODO(12868): The host is big-endian but we need to write the string
-  // contents as little-endian.
-  USE(string);
-  USE(start);
-  UNIMPLEMENTED();
-#else
-#error Unknown endianness
-#endif
 }
 
 RUNTIME_FUNCTION(Runtime_WasmStringAsWtf8) {
   DCHECK_EQ(1, args.length());
   HandleScope scope(isolate);
   DirectHandle<String> string(Cast<String>(args[0]), isolate);
+
+  TSAN_ACQUIRE(string->address());
+
   uint32_t wtf8_length = MeasureWtf8(isolate, string);
   DirectHandle<ByteArray> array = isolate->factory()->NewByteArray(wtf8_length);
 
@@ -2919,6 +2967,9 @@ RUNTIME_FUNCTION(Runtime_WasmStringAdd_NoMapCheck_Shared) {
   DirectHandle<String> left(Cast<String>(args[0]), isolate);
   DirectHandle<String> right(Cast<String>(args[1]), isolate);
 
+  TSAN_ACQUIRE(left->address());
+  TSAN_ACQUIRE(right->address());
+
   DirectHandle<String> result;
   if (isolate->factory()->WasmStringAddShared(left, right).ToHandle(&result)) {
     return *result;
@@ -2951,9 +3002,16 @@ RUNTIME_FUNCTION(Runtime_WasmAllocateContinuation) {
   alignment = RoundUp(alignment, 2 * kSystemPointerSize);
 #endif
   stack->jmpbuf()->fp = kNullAddress;
-  stack->jmpbuf()->sp = RoundDown(stack->base() - arg_buffer_size, alignment);
-  Address arg_buffer = stack->jmpbuf()->sp;
+  Address arg_buffer = RoundDown(stack->base() - arg_buffer_size, alignment);
   stack->set_arg_buffer(arg_buffer);
+  stack->jmpbuf()->sp = arg_buffer;
+#if V8_TARGET_ARCH_X64 || V8_TARGET_ARCH_IA32
+  // Return address slot. The wrapper returns by switching to the parent
+  // jump buffer and does not actually use this slot, but it is read by the
+  // profiler.
+  stack->jmpbuf()->sp -= kSystemPointerSize;
+  base::Memory<Address>(stack->jmpbuf()->sp) = kNullAddress;
+#endif
   stack->jmpbuf()->state = wasm::JumpBuffer::Suspended;
   stack->jmpbuf()->stack_limit = stack->jslimit();
   stack->jmpbuf()->is_on_central_stack = false;
@@ -2985,6 +3043,27 @@ RUNTIME_FUNCTION(Runtime_WasmTypeAssertionFailed) {
   // security issues in ClusterFuzz.
   FATAL("[FuzzerSecurityIssueHigh] Wasm type assertion violation");
 }
+
+#ifdef V8_IS_TSAN
+// Since TSAN does not know about release fences, we must manually define the
+// synchronization between object initialization and reads from that object. We
+// add a TSAN_RELEASE after the object-initialization release fence, and a
+// TSAN_ACQUIRE
+// - at the beginning of each read-only builtin,
+// - before every read of a shared object in generated code, and
+// - whenever an object crosses the Wasm->JS boundary.
+// Explainer:
+// https://docs.google.com/document/d/17RLOdAFJ2HFA4hE83wSsTYdRwHV4ZBiX_jtOUp0qatw/edit?usp=sharing
+RUNTIME_FUNCTION(Runtime_TsanAcquireForInitializationFence) {
+  DCHECK_EQ(1, args.length());
+  SealHandleScope shs(isolate);
+  DisallowGarbageCollection no_gc;
+  Tagged<HeapObject> arg = Cast<HeapObject>(args[0]);
+  if (HeapLayout::InWritableSharedSpace(arg)) TSAN_ACQUIRE(arg.address());
+  return ReadOnlyRoots(isolate).undefined_value();
+}
+#endif  // V8_IS_TSAN
+
 #undef RuntimeArguments
 
 }  // namespace v8::internal

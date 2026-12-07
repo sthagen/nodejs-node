@@ -177,8 +177,8 @@ void RegExpBuiltinsAssembler::SlowStoreLastIndex(TNode<Context> context,
 
 TNode<RegExpData> RegExpBuiltinsAssembler::LoadRegExpDataFromObject(
     TNode<HeapObject> object, int offset) {
-  return LoadTrustedPointerFromObject<kRegExpDataIndirectPointerTag>(object,
-                                                                     offset);
+  return LoadTrustedPointerFromObject<kRegExpDataTrustedPointerTag>(object,
+                                                                    offset);
 }
 
 // On a hit, sets {var_result} to a fresh array over the cached parts and jumps
@@ -267,10 +267,10 @@ void RegExpBuiltinsAssembler::ReplayLastMatchInfo(
   match_info =
       PrepareMatchInfo(context, match_info, SmiTag(register_count), subject);
 
-  // Both sides hold the capture offsets as Smis, so no write barrier is needed.
-  CopyRange(match_info, RegExpMatchInfo::OffsetOfElementAt(0), last_match_cache,
-            FixedArray::OffsetOfElementAt(0), register_count,
-            UNSAFE_SKIP_WRITE_BARRIER);
+  // Both sides hold the capture offsets as Smis.
+  CopyRange<Smi>(match_info, RegExpMatchInfo::OffsetOfElementAt(0),
+                 last_match_cache, FixedArray::OffsetOfElementAt(0),
+                 register_count);
   Goto(&done);
 
   BIND(&done);
@@ -292,10 +292,9 @@ TNode<FixedArray> RegExpBuiltinsAssembler::SnapshotLastMatchInfo(
 
   TNode<FixedArray> snapshot =
       CAST(AllocateFixedArray(PACKED_ELEMENTS, register_count));
-  // Both sides hold the capture offsets as Smis, so no write barrier is needed.
-  CopyRange(snapshot, FixedArray::OffsetOfElementAt(0), match_info,
-            RegExpMatchInfo::OffsetOfElementAt(0), register_count,
-            UNSAFE_SKIP_WRITE_BARRIER);
+  // Both sides hold the capture offsets as Smis.
+  CopyRange<Smi>(snapshot, FixedArray::OffsetOfElementAt(0), match_info,
+                 RegExpMatchInfo::OffsetOfElementAt(0), register_count);
   var_result = snapshot;
   Goto(&done);
 
@@ -926,7 +925,7 @@ TNode<UintPtrT> RegExpBuiltinsAssembler::RegExpExecInternal(
   TVARIABLE(RawPtrT, var_string_start);
   TVARIABLE(RawPtrT, var_string_end);
 #ifdef V8_ENABLE_SANDBOX
-  using kVarCodeT = IndirectPointerHandleT;
+  using kVarCodeT = TrustedPointerHandleT;
 #else
   using kVarCodeT = Object;
 #endif
@@ -971,7 +970,7 @@ TNode<UintPtrT> RegExpBuiltinsAssembler::RegExpExecInternal(
 
 #ifdef V8_ENABLE_SANDBOX
   GotoIf(
-      Word32Equal(var_code.value(), Int32Constant(kNullIndirectPointerHandle)),
+      Word32Equal(var_code.value(), Int32Constant(kNullTrustedPointerHandle)),
       &runtime);
 #else
   GotoIf(TaggedIsSmi(var_code.value()), &runtime);
@@ -1035,7 +1034,7 @@ TNode<UintPtrT> RegExpBuiltinsAssembler::RegExpExecInternal(
 
 #ifdef V8_ENABLE_SANDBOX
     TNode<Code> code = TrustedCast<Code>(
-        ResolveIndirectPointerHandle(var_code.value(), kCodeIndirectPointerTag),
+        ResolveTrustedPointerHandle(var_code.value(), kCodeTrustedPointerTag),
         "from trusted table");
 #else
     TNode<Code> code = TrustedCast<Code>(var_code.value(), "no sandbox");
